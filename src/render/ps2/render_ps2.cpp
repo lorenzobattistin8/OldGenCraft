@@ -1,4 +1,3 @@
-
 #include "render/render_manager.h"
 void chunkMeshFree(void* p);
 #include "gpu/texture.h"
@@ -314,6 +313,226 @@ void unswizzle(unsigned char* dst, const unsigned char* src, int rowBytes, int h
 int texPages(int psm, int tbw, int h) {
     int pw = 64, ph = 32;
     if (psm == GS_PSM_16) ph = 64;
+    if (psm == GS_PSM_8) { pw = 128; ph = 64; }
+    if (psm == GS_PSM_4) { pw = 128; ph = 128; }
+    const int wPages = (tbw * 64 + pw - 1) / pw;
+    return wPages * ((h + ph - 1) / ph);
+}
+
+int s_lumAlpha = 0;
+bool s_glintTint = false;
+int lumMode() {
+    if (s_blend && s_blendSrc == Renderer::BLEND_FIX && (s_fixSrc & 0xFFFFFF) == 0 &&
+        s_blendDst == Renderer::BLEND_ONE_MINUS_OTHER_COLOUR) return 3;
+    if (!s_blend || s_blendSrc != Renderer::BLEND_OTHER_COLOUR || s_blendDst != Renderer::BLEND_FIX) return 0;
+    if ((s_fixDst & 0xFFFFFF) == 0xFFFFFF) return 1;
+    if ((s_fixDst & 0xFFFFFF) == 0) return 2;
+    return 0;
+}
+bool lumAlphaBlend() { return lumMode() != 0; }
+
+void convert(GsTex* t, const Pending& p, unsigned char* (*alloc)(size_t)) {
+    const int bpt = bitsPerTexel(p.fmt);
+    const int rowBytes = p.stride * bpt / 8;
+    const unsigned char* src = (const unsigned char*)p.px;
+    const size_t srcBytes = (size_t)rowBytes * p.h;
+    t->psm = p.fmt == TEX_FMT_T8 ? GS_PSM_8 : p.fmt == TEX_FMT_T4 ? GS_PSM_4
+           : (p.fmt == TEX_FMT_5551 || p.fmt == TEX_FMT_5650) ? GS_PSM_16 : GS_PSM_32;
+    const bool swz = p.swizzled && rowBytes % 16 == 0 && p.h % 8 == 0;
+    const bool lum = t->lumAlpha && p.fmt == TEX_FMT_8888;
+    const bool needConvert = lum || swz || p.fmt == TEX_FMT_4444 || p.fmt == TEX_FMT_5650 || p.stride != p.w ||
+                             ((uintptr_t)src & 15) || (srcBytes & 15);
+    if (!needConvert) { t->conv = 0; return; }
+    const int outBpt = t->psm == GS_PSM_32 ? 32 : t->psm == GS_PSM_16 ? 16 : bpt;
+    const size_t outRow = (size_t)p.w * outBpt / 8;
+    const size_t outBytes = (outRow * p.h + 15) & ~(size_t)15;
+    unsigned char* out = alloc(outBytes);
+    if (!out) { t->conv = 0; return; }
+    memset(out, 0, outBytes);
+
+    const unsigned char* lin = src;
+    unsigned char* tmp = 0;
+    if (swz) {
+        tmp = (unsigned char*)malloc(srcBytes);
+        if (tmp) { unswizzle(tmp, src, rowBytes, p.h); lin = tmp; }
+    }
+    for (int y = 0; y < p.h; y++) {
+        const unsigned char* r = lin + (size_t)y * rowBytes;
+        unsigned char* o = out + y * outRow;
+        if (p.fmt == TEX_FMT_4444) {
+            unsigned int* d = (unsigned int*)o;
+            for (int x = 0; x < p.w; x++) {
+                const unsigned short s = r[2 * x] | r[2 * x + 1] << 8;
+                d[x] = (s & 15) * 17 | ((s >> 4) & 15) * 17 << 8 | ((s >> 8) & 15) * 17 << 16 | (unsigned)((s >> 12) * 17) << 24;
+            }
+        } else if (p.fmt == TEX_FMT_5650) {
+            unsigned short* d = (unsigned short*)o;
+            for (int x = 0; x < p.w; x++) {
+                const unsigned short s = r[2 * x] | r[2 * x + 1] << 8;
+                d[x] = (s & 31) | ((s >> 6) & 31) << 5 | (s >> 11) << 10 | 0x8000;
+            }
+        } else if (lum) {
+            const unsigned int* in = (const unsigned int*)r;
+            unsigned int* d = (unsigned int*)o;
+            for (int x = 0; x < p.w; x++) {
+                const unsigned int c = in[x];
+                const unsigned int l = ((c & 255) + ((c >> 8) & 255) + ((c >> 16) & 255)) / 3;
+                if (t->lumAlpha == 3) d[x] = (c & 0xFFFFFFu) | (l * 128 / 255) << 24;
+                else if (t->lumAlpha == 2)
+                    d[x] = (c & 0xFFFFFFu) | ((c >> 24) < 128 ? 128u : l * 128 / 255) << 24;
+                else
+                    d[x] = (c & 0xFFFFFFu) | (l * 80 / 255) << 24;
+            }
+        } else memcpy(o, r, outRow);
+    }
+    free(tmp);
+    t->conv = out;
+}
+
+unsigned char* heapAlloc(size_t n) { return (unsigned char*)memalign(64, n); }
+unsigned char* frameAlloc(size_t n) { return (unsigned char*)arenaAlloc((int)n); }
+
+void buildClut(GsTex* t, const Pending& p, unsigned int* dst) {
+    const int n = p.fmt == TEX_FMT_T8 ? 256 : 16;
+    for (int i = 0; i < n; i++) {
+        const unsigned int c = p.pal && i < p.palEntries ? p.pal[i] : 0;
+
+        const int pos = n == 256 ? ((i & ~0x18) | ((i & 8) << 1) | ((i & 16) >> 1)) : i;
+        dst[pos] = c;
+    }
+    (void)t;
+}
+
+void upload(const void* data, int bytes, int dbp, int dbw, int psm, int w, int h, int dy = 0) {
+    s_diag.uploads++; s_diag.uploadBytes += bytes;
+    adBegin();
+    ad(GS_REG_BITBLTBUF, GS_SET_BITBLTBUF(0, 0, 0, dbp, dbw, psm));
+    ad(GS_REG_TRXPOS, GS_SET_TRXPOS(0, 0, 0, dy, 0));
+    ad(GS_REG_TRXREG, GS_SET_TRXREG(w, h));
+    ad(GS_REG_TRXDIR, GS_SET_TRXDIR(0));
+    adEnd();
+    const unsigned char* p = (const unsigned char*)data;
+    int qwLeft = (bytes + 15) / 16;
+    while (qwLeft > 0) {
+        const int n = qwLeft > 32767 ? 32767 : qwLeft;
+        ensureRoom(4);
+        s_cur[0] = GIF_SET_TAG(n, 1, 0, 0, 2, 0); s_cur[1] = 0; s_cur += 2;
+        closeCnt();
+        s_cur[0] = DMATAG(n, 0, DMA_TAG_REF, 0, (unsigned int)(uintptr_t)p & 0x0FFFFFFF, 0); s_cur[1] = 0;
+        s_cur += 2;
+        openCnt();
+        p += n * 16;
+        qwLeft -= n;
+    }
+}
+
+int vramAlloc(int pages) {
+    if (pages > PAGE_END - PAGE_TEX0) return -1;
+    if (s_vramNext + pages > PAGE_END) { s_vramNext = PAGE_TEX0; s_vramGen++; }
+    const int at = s_vramNext;
+    s_vramNext += pages;
+    return at;
+}
+
+int usableMips(const GsTex* t, const Pending& p) {
+    if (t->conv || p.fmt != TEX_FMT_8888 || p.swizzled || p.levels <= 0) return 0;
+    int n = 0, w = p.w, h = p.h;
+    for (; n < p.levels && n < 3; n++) {
+        w >>= 1; h >>= 1;
+        if (w < 8 || h < 8 || !p.mipPx[n] || ((uintptr_t)p.mipPx[n] & 15)) break;
+    }
+    return n;
+}
+
+bool makeResident(GsTex* t, const Pending& p, bool scratch) {
+    if (t->convDirty) {
+        if (!scratch) free(t->conv);
+        convert(t, p, scratch ? frameAlloc : heapAlloc);
+        if (t->psm == GS_PSM_8 || t->psm == GS_PSM_4) {
+            if (!t->clut) t->clut = scratch ? (unsigned int*)arenaAlloc(1024) : (unsigned int*)memalign(64, 1024);
+            if (t->clut) buildClut(t, p, t->clut);
+        }
+        t->convDirty = false;
+        t->dirty = true;
+    }
+    if (t->gen == s_vramGen && !t->dirty && !scratch && usableMips(t, p) > t->mipN) t->dirty = true;
+    if (t->gen == s_vramGen && !t->dirty) {
+        if (t->bands == 0) return true;
+        if (t->bands <= GsTex::BANDS) {
+            const int rowBytes = p.w * (t->psm == GS_PSM_32 ? 4 : 2);
+            for (int k = 0; k < t->bands; k++) {
+                const int y0 = (int)(t->bandLo[k] / rowBytes);
+                int y1 = (int)((t->bandHi[k] + rowBytes - 1) / rowBytes);
+                if (y1 > p.h) y1 = p.h;
+                s_diag.upBand++;
+                if (y1 > y0)
+                    upload((const unsigned char*)p.px + (size_t)y0 * rowBytes, (y1 - y0) * rowBytes,
+                           t->tbp, t->tbw, t->psm, p.w, y1 - y0, y0);
+            }
+            adBegin();
+            ad(GS_REG_TEXFLUSH, 0);
+            adEnd();
+            t->bands = 0;
+            return true;
+        }
+        t->dirty = true;
+    }
+    {
+        const int why = scratch ? 1 : t->dirty ? 2 : 3;
+        if (why == 1) s_diag.upScratch++; else if (why == 2) s_diag.upConv++; else s_diag.upEvict++;
+        if (p.w * p.h >= s_diag.bigW * s_diag.bigH) { s_diag.bigW = p.w; s_diag.bigH = p.h; s_diag.bigFmt = p.fmt * 10 + (p.swizzled ? 1 : 0); s_diag.bigWhy = why; }
+    }
+    t->bands = 0;
+    t->tw = log2ceil(p.w); t->th = log2ceil(p.h);
+    t->tbw = (t->psm == GS_PSM_8 || t->psm == GS_PSM_4) ? ((p.w + 127) / 128) * 2 : (p.w + 63) / 64;
+    if (t->tbw < 1) t->tbw = 1;
+    const bool hasClut = t->psm == GS_PSM_8 || t->psm == GS_PSM_4;
+
+    t->mipN = scratch ? 0 : usableMips(t, p);
+    const int basePages = texPages(t->psm, t->tbw, p.h);
+    int mipPages[3] = { 0, 0, 0 };
+    for (int k = 0; k < t->mipN; k++) {
+        t->mtbw[k] = ((p.w >> (k + 1)) + 63) / 64;
+        mipPages[k] = texPages(GS_PSM_32, t->mtbw[k], p.h >> (k + 1));
+    }
+    t->pages = basePages + mipPages[0] + mipPages[1] + mipPages[2] + (hasClut ? 1 : 0);
+    const int at = vramAlloc(t->pages);
+    if (at < 0) return false;
+    t->tbp = at * 32;
+    for (int k = 0, pg = at + basePages; k < t->mipN; pg += mipPages[k], k++) {
+        t->mtbp[k] = pg * 32;
+        upload(p.mipPx[k], (p.w >> (k + 1)) * (p.h >> (k + 1)) * 4, t->mtbp[k], t->mtbw[k], GS_PSM_32,
+               p.w >> (k + 1), p.h >> (k + 1));
+    }
+    t->cbp = hasClut ? (at + t->pages - 1) * 32 : 0;
+    const void* data = t->conv ? t->conv : p.px;
+    const int outBpt = t->psm == GS_PSM_32 ? 32 : t->psm == GS_PSM_16 ? 16 : t->psm == GS_PSM_8 ? 8 : 4;
+    upload(data, p.w * p.h * outBpt / 8, t->tbp, t->tbw, t->psm, p.w, p.h);
+    if (hasClut && t->clut) {
+        if (t->psm == GS_PSM_8) upload(t->clut, 1024, t->cbp, 1, GS_PSM_32, 16, 16);
+        else upload(t->clut, 64, t->cbp, 1, GS_PSM_32, 8, 2);
+    }
+    adBegin();
+    ad(GS_REG_TEXFLUSH, 0);
+    adEnd();
+    s_sent.tex0 = ~0ull;
+    t->gen = s_vramGen;
+    t->dirty = false;
+    return true;
+}
+
+GsTex* bindTexture() {
+    if (!s_tex.px || s_tex.w <= 0 || s_tex.h <= 0 || s_tex.w > 1024 || s_tex.h > 1024) { s_diag.bindFail++; return 0; }
+    if (s_tex.fmt == TEX_FMT_T16 || s_tex.fmt == TEX_FMT_T32) return 0;
+    GsTex* t = 0;
+    if (inArena(s_tex.px)) {
+        t = &s_scratch;
+        t->clut = 0; t->conv = 0; t->convDirty = true; t->gen = 0; t->lumAlpha = s_lumAlpha;
+        return makeResident(t, s_tex, true) ? t : 0;
+    }
+    const unsigned int ph = palHash();
+    for (GsTex* e : s_texCache)
+        if (e->px == s_tex.px && e->fmt == s_tex.fmt && e->w == s_tex.w && e->h == s_t GS_PSM_16) ph = 64;
     if (psm == GS_PSM_8) { pw = 128; ph = 64; }
     if (psm == GS_PSM_4) { pw = 128; ph = 128; }
     const int wPages = (tbw * 64 + pw - 1) / pw;
