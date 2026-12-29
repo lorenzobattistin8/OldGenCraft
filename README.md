@@ -360,4 +360,4 @@ Microsoft, Sony or Nintendo, and all trademarks belong to their owners. If you h
 something here and want it removed, open an issue.
 
 It comes with **no warranty of any kind**. Running homebrew on your console is your own choice
-and your own risk.
+and your own risk. 
