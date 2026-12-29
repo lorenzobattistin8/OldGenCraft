@@ -2620,7 +2620,7 @@ void Renderer::StateSetTextureLodSlope(float slope, float bias) {
     s_lodConst = slope <= 0;
     s_lodK = s_lodConst ? 0 : lodSlopeK(slope, bias);
 }
-void Renderer::StateSetFogEnable(bool on) { s_fog = on; }
+void Renderer::StateSetFogEnable(bool on) { s_fog = false; }
 void Renderer::StateSetFog(float n, float f, unsigned int abgr) { s_fogNear = n; s_fogFar = f; s_fogColour = abgr; }
 void Renderer::StateSetLightingEnable(bool on) { s_lighting = on; }
 void Renderer::StateSetLightEnable(int light, bool on) { s_light[light & 3] = on; }
