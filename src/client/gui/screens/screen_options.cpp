@@ -300,13 +300,14 @@ static const int   kSquareChunks[4] = { 2, 3, 4, 6 };
 #define RENDER_DIST_RUNGS 4
 #else
 static const float kRenderDist[3] = { 12.0f, 16.0f, 24.0f };
-static const int   kSquareChunks[3] = { 2, 3, 4 };
+static const int   kSquareChunks[3] = { 2, 4, 4 };
 #define RENDER_DIST_RUNGS 3
 #endif
 int g_squareChunks = 3;
 extern int g_lowMemPsp;
 
 #if defined(PLATFORM_GC)
+
 static int renderDistChoices() { return RENDER_DIST_RUNGS; }
 #else
 static int renderDistChoices() { return g_lowMemPsp ? 2 : RENDER_DIST_RUNGS; }
